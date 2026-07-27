@@ -144,9 +144,3 @@ def decode_dna(dna_code: str) -> list[int]:
     if not isinstance(dna_code, str):
         raise DNAError(f"dna_code ผิดรูปแบบ: {dna_code!r}")
     return list(_decode_cached(dna_code))
-
-
-def dna_summary(dna_code: str) -> dict:
-    dna = decode_dna(dna_code)
-    return {"dna_code": dna_code, "length": len(dna),
-            "ones": int(sum(dna)), "head": dna[:8]}
