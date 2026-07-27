@@ -107,6 +107,26 @@ def test_legacy_semantics_rows_keep_their_stored_ledger():
     assert float(fixed["ΔAₙ ต่อสเต็ป (USD)"].iloc[2]) == 0.0    # gated row freezes
 
 
+def test_missing_semantics_column_is_treated_as_not_gated():
+    """Frame ที่ไม่มีคอลัมน์ semantics เลย (เก่ากว่า v1 ด้วยซ้ำ) ต้องไม่ถูกคำนวณด้วยสูตร
+    gated_theoretical_v2 — เหมือน semantics เก่าอื่น ๆ ที่ recompute ต้อง "ไม่แตะ" ค่าเดิม"""
+    df = pd.DataFrame([
+        _row(0, 100.0, "READY_BUY", 1, 0.0,
+             **{"Rₙ อ้างอิง (USD)": 7.0, "ΔAₙ ต่อสเต็ป (USD)": 7.0,
+                "Aₙ สะสม (USD)": 7.0, "Eₙ ส่วนเกินสะสม (USD)": 7.0}),
+        _row(1, 104.0, "READY_SELL", 1, 1.0,
+             **{"Rₙ อ้างอิง (USD)": 8.0, "ΔAₙ ต่อสเต็ป (USD)": 8.0,
+                "Aₙ สะสม (USD)": 15.0, "Eₙ ส่วนเกินสะสม (USD)": 7.0}),
+    ]).drop(columns=["semantics"])
+    fixed = recompute_gated_ledger(df, p0=P0)
+    assert float(fixed["ΔAₙ ต่อสเต็ป (USD)"].iloc[1]) == 8.0
+    assert float(fixed["Aₙ สะสม (USD)"].iloc[1]) == 15.0
+
+    report, _ = integrity_report(df, p0_hint=P0)
+    e4 = report.loc[report["ข้อ"] == "E4"].iloc[0]
+    assert "ข้าม" in str(e4["หมายเหตุ"])
+
+
 def test_e8_states_the_strict_rule():
     df = pd.DataFrame([
         _row(0, 100.0, "PASS_DNA_ZERO", 0, 0.0),
