@@ -150,9 +150,13 @@ def _traded_flags(df: pd.DataFrame) -> list[bool]:
 
 
 def _gated_flags(df: pd.DataFrame) -> list[bool]:
-    """แถวไหนอยู่ใต้ semantics gated_theoretical_v2 (แถวเก่าห้ามคำนวณด้วยสมการนี้)"""
+    """แถวไหนอยู่ใต้ semantics gated_theoretical_v2 (แถวเก่าห้ามคำนวณด้วยสมการนี้)
+
+    ไม่มีคอลัมน์ semantics เลย -> ทั้ง frame มาจากก่อนมีฟิลด์นี้ (เก่ากว่า v1 ด้วยซ้ำ)
+    ถือว่าไม่ gated ทั้งหมด (fail safe เหมือน semantics เก่าอื่น ๆ) ไม่ใช่ถือว่า gated
+    """
     if "semantics" not in df.columns:
-        return [True] * len(df)
+        return [False] * len(df)
     return df["semantics"].astype(str).eq(GATED_SEMANTICS).tolist()
 
 
@@ -266,7 +270,7 @@ def integrity_report(df: pd.DataFrame, p0_hint: float | None = None,
         add("E3", "Rₙ = FIX_C × ln(Pₙ/P₀)", None, True, "ข้าม — ไม่รู้ P₀ (ไม่มีแถว genesis/state)")
 
     # แถว semantics เก่า (legacy price-formula / cycle_realized_v1): ตรวจสมการ gated ไม่ได้
-    gated = _gated_flags(df) if "semantics" in df.columns else [False] * len(df)
+    gated = _gated_flags(df)
 
     # reconstruct P_acted (ราคาแถว act ล่าสุด) จาก decision series:
     # act -> เลื่อนเป็น Pₙ ; pass -> แช่แข็ง
