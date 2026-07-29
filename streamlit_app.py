@@ -99,9 +99,9 @@ def render_live_dashboard() -> None:
     n_corr = count_ledger_corrections(df, df_fixed)
     if n_corr:
         st.warning(
-            f"⚠️ engine เขียน ledger ผิด {n_corr} แถว (แถว PASS ที่ยัง act — ΔAₙ ≠ 0) "
-            "— ตาราง/กราฟด้านล่างถูก **คำนวณใหม่ตามหลักการแช่แข็ง** (ทุก PASS ทั้ง "
-            "PASS_DNA_ZERO และ PASS_THRESHOLD → ΔAₙ = 0, Aₙ ค้าง) ควรแก้ engine ต้นทางด้วย"
+            f"⚠️ engine เขียน ledger ผิด {n_corr} แถว (แถวที่ยังไม่มี fill แต่ ΔAₙ ≠ 0) "
+            "— ตาราง/กราฟด้านล่างถูก **คำนวณใหม่ตามหลักการแช่แข็ง** (PASS ทุกชนิด และ "
+            "READY ที่ broker ยังไม่ยืนยัน fill → ΔAₙ = 0, Aₙ ค้าง) ควรแก้ engine ต้นทางด้วย"
         )
     df = df_fixed
 
@@ -114,9 +114,10 @@ def render_live_dashboard() -> None:
 
     st.subheader("Recurrence: Rₙ (อ้างอิง) vs Aₙ (gated ledger) vs Eₙ (smooth)")
     st.caption(
-        "gated_theoretical_v2: แถว act (เทรดจริง READY_BUY/SELL) ΔAₙ = FIX_C×(Pₙ/P_acted−1) "
-        "เทียบราคาแถว act ล่าสุด · แถว pass (ไม่เทรด — PASS_DNA_ZERO หรือ PASS_THRESHOLD, "
-        "จำนวนสั่ง = 0) ΔAₙ = 0, Aₙ ค้าง, Eₙ ค้างค่า act ล่าสุด (smooth) — Eₙ ไม่ลดและ ≥ 0 เสมอ"
+        "execution_confirmed_v1: แถว act (broker ยืนยัน fill แล้วเท่านั้น) "
+        "ΔAₙ = FIX_C×(P_fill/P_acted−1) เทียบราคาที่ fill ครั้งล่าสุด · แถว pass "
+        "(PASS ทุกชนิด และ READY ที่ยังไม่ fill) ΔAₙ = 0, Aₙ ค้าง, Eₙ ค้างค่า act ล่าสุด "
+        "(smooth) — Eₙ วัดส่วนเกินสุทธิหลังหัก slippage จึงติดลบเล็กน้อยได้หลัง fill ที่ราคาไม่ดี"
     )
     chart_df = df.set_index("DNA step")[[
         "Rₙ อ้างอิง (USD)", "Aₙ สะสม (USD)", "Eₙ ส่วนเกินสะสม (USD)"]].astype(float)

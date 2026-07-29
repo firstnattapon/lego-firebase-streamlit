@@ -134,6 +134,10 @@ def test_e8_states_the_strict_rule():
     ])
     report, ok = integrity_report(recompute_gated_ledger(df, p0=P0), p0_hint=P0)
     e8 = report.loc[report["ข้อ"] == "E8"].iloc[0]
-    assert e8["สมการ/กฎ"] == "signal=1 + READY + qty>0 เท่านั้นที่เทรด; ทุกกรณีอื่นแช่แข็ง"
+    # "ตัดสินใจเทรด", not "เทรด": under execution_confirmed_v1 a READY row is a
+    # valid decision whose ledger still stays frozen until a fill confirms, so
+    # E8 is about the decision columns and E4 is what checks the freeze.
+    assert e8["สมการ/กฎ"] == ("signal=1 + READY + qty>0 เท่านั้นที่ตัดสินใจเทรด; "
+                              "ทุกกรณีอื่น qty = 0")
     assert bool(e8["ผ่าน"]) is False and e8["หมายเหตุ"] == "ผิด 1 แถว"
     assert ok is False
