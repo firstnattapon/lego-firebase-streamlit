@@ -18,6 +18,7 @@ invariant:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -144,6 +145,13 @@ def decode_dna(dna_code: str) -> list[int]:
     if not isinstance(dna_code, str):
         raise DNAError(f"dna_code ผิดรูปแบบ: {dna_code!r}")
     return list(_decode_cached(dna_code))
+
+
+def dna_fingerprint(dna_code: str) -> str:
+    """Digest contract shared with lego-firebase for decoded-gate provenance."""
+    return hashlib.sha256(
+        ",".join(str(bit) for bit in _decode_cached(dna_code)).encode()
+    ).hexdigest()[:16]
 
 
 def dna_summary(dna_code: str) -> dict:

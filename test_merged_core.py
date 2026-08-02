@@ -107,7 +107,7 @@ def test_legacy_semantics_rows_keep_their_stored_ledger():
     assert float(fixed["ΔAₙ ต่อสเต็ป (USD)"].iloc[2]) == 0.0    # gated row freezes
 
 
-def test_missing_semantics_column_is_treated_as_not_gated():
+def test_missing_semantics_is_preserved_but_integrity_fails_closed():
     """Frame ที่ไม่มีคอลัมน์ semantics เลย (เก่ากว่า v1 ด้วยซ้ำ) ต้องไม่ถูกคำนวณด้วยสูตร
     gated_theoretical_v2 — เหมือน semantics เก่าอื่น ๆ ที่ recompute ต้อง "ไม่แตะ" ค่าเดิม"""
     df = pd.DataFrame([
@@ -122,9 +122,11 @@ def test_missing_semantics_column_is_treated_as_not_gated():
     assert float(fixed["ΔAₙ ต่อสเต็ป (USD)"].iloc[1]) == 8.0
     assert float(fixed["Aₙ สะสม (USD)"].iloc[1]) == 15.0
 
-    report, _ = integrity_report(df, p0_hint=P0)
+    report, ok = integrity_report(df, p0_hint=P0)
     e4 = report.loc[report["ข้อ"] == "E4"].iloc[0]
-    assert "ข้าม" in str(e4["หมายเหตุ"])
+    assert not ok
+    assert bool(e4["ผ่าน"]) is False
+    assert "fail closed" in str(e4["หมายเหตุ"])
 
 
 def test_e8_states_the_strict_rule():
