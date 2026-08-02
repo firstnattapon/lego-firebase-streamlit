@@ -19,7 +19,8 @@ import streamlit as st
 from firebase_admin import credentials, db
 
 from dna_engine import DNAError
-from lego_dash_core import (DEFAULT_GATED_DNA, MAX_REBALANCING_STEPS, MONEY_COLS,
+from lego_dash_core import (DEFAULT_GATED_DNA, EXECUTION_CONFIRMED_SEMANTICS,
+                            MAX_REBALANCING_STEPS, MONEY_COLS,
                             build_gate_actions, count_ledger_corrections,
                             default_chain_index, filter_audit_rows,
                             gated_rebalancing_cashflow_from_prices,
@@ -87,37 +88,61 @@ def render_live_dashboard() -> None:
     else:
         selected = None
 
+    execution_mode = ("semantics" in df.columns
+                      and df["semantics"].astype(str)
+                      .eq(EXECUTION_CONFIRMED_SEMANTICS).any())
+
     # P₀ จาก state pointer (chain ตัดหน้า) — genesis จะ fallback = ราคาแถวแรกใน recompute
     p0_hint = None
     if selected and isinstance(state, dict):
         raw = (state.get(selected) or {}).get("p0")
         p0_hint = float(raw) if raw is not None else None
 
-    # dashboard เป็น read-only: ไม่เชื่อค่า recurrence ที่ engine เขียน (อาจมี PASS ที่ยัง
-    # act ผิด) → derive ledger ใหม่ตามหลักการแช่แข็ง จากราคา+การตัดสินใจ ก่อนแสดงเสมอ
+    # dashboard เป็น read-only: derive recurrence ใหม่ตาม semantics ก่อนแสดงเสมอ;
+    # v2 ใช้ decision ส่วน v3 ใช้เฉพาะหลักฐาน broker fill ที่ FINALIZED.
     df_fixed = recompute_gated_ledger(df, p0=p0_hint)
     n_corr = count_ledger_corrections(df, df_fixed)
     if n_corr:
-        st.warning(
-            f"⚠️ engine เขียน ledger ผิด {n_corr} แถว (แถว PASS ที่ยัง act — ΔAₙ ≠ 0) "
-            "— ตาราง/กราฟด้านล่างถูก **คำนวณใหม่ตามหลักการแช่แข็ง** (ทุก PASS ทั้ง "
-            "PASS_DNA_ZERO และ PASS_THRESHOLD → ΔAₙ = 0, Aₙ ค้าง) ควรแก้ engine ต้นทางด้วย"
-        )
+        if execution_mode:
+            st.warning(
+                f"⚠️ engine เขียน ledger ไม่ตรง execution-confirmed contract {n_corr} แถว "
+                "— ตาราง/กราฟด้านล่างคำนวณใหม่จาก fill ที่ FINALIZED เท่านั้น; "
+                "pending/rejected/PASS แช่แข็ง ควรตรวจ engine และ order audit ต้นทาง"
+            )
+        else:
+            st.warning(
+                f"⚠️ engine เขียน ledger ผิด {n_corr} แถว (แถว PASS ที่ยัง act — ΔAₙ ≠ 0) "
+                "— ตาราง/กราฟด้านล่างถูก **คำนวณใหม่ตามหลักการแช่แข็ง** (ทุก PASS ทั้ง "
+                "PASS_DNA_ZERO และ PASS_THRESHOLD → ΔAₙ = 0, Aₙ ค้าง) ควรแก้ engine ต้นทางด้วย"
+            )
     df = df_fixed
 
     latest = df.iloc[-1]
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("สถานะล่าสุด", latest.get("สถานะ", "—"))
+    c1.metric("สถานะตัดสินใจล่าสุด" if execution_mode else "สถานะล่าสุด",
+              latest.get("สถานะ", "—"))
     c2.metric("DNA step", int(latest.get("DNA step", 0)))
     c3.metric("Pₙ (USD)", f"{float(latest.get('ราคา Pₙ (USD)', 0)):.2f}")
     c4.metric("Eₙ สะสม (USD)", f"{float(latest.get('Eₙ ส่วนเกินสะสม (USD)', 0)):.2f}")
 
-    st.subheader("Recurrence: Rₙ (อ้างอิง) vs Aₙ (gated ledger) vs Eₙ (smooth)")
-    st.caption(
-        "gated_theoretical_v2: แถว act (เทรดจริง READY_BUY/SELL) ΔAₙ = FIX_C×(Pₙ/P_acted−1) "
-        "เทียบราคาแถว act ล่าสุด · แถว pass (ไม่เทรด — PASS_DNA_ZERO หรือ PASS_THRESHOLD, "
-        "จำนวนสั่ง = 0) ΔAₙ = 0, Aₙ ค้าง, Eₙ ค้างค่า act ล่าสุด (smooth) — Eₙ ไม่ลดและ ≥ 0 เสมอ"
-    )
+    if execution_mode:
+        st.caption(
+            f"Execution cashflow ล่าสุด: {latest.get('cashflow_status', '—')} · "
+            "READY_BUY/READY_SELL คือ decision intent ไม่ใช่หลักฐานว่า fill แล้ว"
+        )
+        st.subheader("Recurrence: Rₙ (อ้างอิง) vs Aₙ (execution-confirmed) vs Eₙ (smooth)")
+        st.caption(
+            "execution_confirmed_v1: act เฉพาะ cashflow_status=FINALIZED ที่มี "
+            "execution_quantity และ execution_price > 0 · ΔAₙ ใช้ราคาที่ fill จริง; "
+            "pending/rejected/PASS แช่แข็ง Aₙ/P_acted · Rₙ ยังวิ่งตาม quote Pₙ ทุกแถว"
+        )
+    else:
+        st.subheader("Recurrence: Rₙ (อ้างอิง) vs Aₙ (gated ledger) vs Eₙ (smooth)")
+        st.caption(
+            "gated_theoretical_v2: แถว act (READY_BUY/SELL) ΔAₙ = FIX_C×(Pₙ/P_acted−1) "
+            "เทียบราคาแถว act ล่าสุด · แถว pass (ไม่เทรด — PASS_DNA_ZERO หรือ PASS_THRESHOLD, "
+            "จำนวนสั่ง = 0) ΔAₙ = 0, Aₙ ค้าง, Eₙ ค้างค่า act ล่าสุด (smooth) — Eₙ ไม่ลดและ ≥ 0 เสมอ"
+        )
     chart_df = df.set_index("DNA step")[[
         "Rₙ อ้างอิง (USD)", "Aₙ สะสม (USD)", "Eₙ ส่วนเกินสะสม (USD)"]].astype(float)
     st.line_chart(chart_df)
@@ -152,9 +177,10 @@ def render_live_dashboard() -> None:
 def render_rebalancing_101() -> None:
     st.subheader("🧬 Gated demo — DNA gate + บัญชีแบบแช่แข็ง (gated_theoretical_v2)")
     st.caption(
-        "ตรงกับ ledger จริงของ lego-firebase — ledger คีย์ที่ **การเทรดจริง (การตัดสินใจ)** "
-        "ไม่ใช่ DNA signal ดิบ: **ทุกแถวรวมแถวจำนวนสั่ง = 0** commit ภายใต้ semantics "
-        "gated_theoretical_v2 (“บัญชีแบบแช่แข็ง”) ไม่มีแถวไหนถูกทิ้ง"
+        "แบบจำลองเชิงสอนของ historical semantics `gated_theoretical_v2`: ใน Testing Lab "
+        "ที่ไม่มี threshold นี้ gate 1 ถือเป็น act และ gate 0 แช่แข็ง · Live Dashboard ปัจจุบัน "
+        "รองรับ `execution_confirmed_v1` ซึ่ง "
+        "ขยับ Aₙ เฉพาะ broker-confirmed fill; Testing Lab นี้ยังคง input/output เดิม"
     )
     st.markdown(
         "- **act (READY_BUY/READY_SELL, จำนวนสั่ง > 0 — เทรดจริง):** ΔAₙ = Fix_c × "

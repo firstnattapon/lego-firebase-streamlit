@@ -6,10 +6,11 @@
   - integrity_report : ตรวจสมการ LEGO ต่อแถวจากค่า full precision (E1–E8)
   - recompute_gated_ledger : derive recurrence ใหม่ตามหลักการแช่แข็ง ก่อนแสดงผลเสมอ
 
-นโยบายเดียวทั้งไฟล์ (gated_theoretical_v2):
-  - act เมื่อ **signal = 1 และ สถานะ READY_BUY/READY_SELL และ จำนวนสั่ง > 0** เท่านั้น
+รองรับ cashflow contract ตาม ``semantics`` ของแต่ละแถว:
+  - gated_theoretical_v2: act จาก decision READY_* + signal/quantity ตาม historical contract
+  - execution_confirmed_v1: act เฉพาะ broker-confirmed fill ที่มี execution qty/price > 0
   - ทุกกรณีอื่นแช่แข็ง: ΔAₙ = 0, Aₙ ค้าง, P_acted ค้าง
-  - ไม่แช่แข็ง Rₙ เด็ดขาด — Rₙ = FIX_C × ln(Pₙ/P₀) ตามราคาตลาดทุกแถว
+  - ไม่แช่แข็ง Rₙ เด็ดขาด — Rₙ = FIX_C × ln(Pₙ/P₀) จาก quote Pₙ ทุกแถว
 """
 from __future__ import annotations
 
@@ -54,6 +55,20 @@ META_COLS = ["run_id", "chain_key", "version", "committed", "semantics",
 GATED_SEMANTICS = "gated_theoretical_v2"
 # semantics เก่า (ก่อน v2): ΔAₙ = กำไร realized จากรอบ Buy↔Sell ที่จับคู่ปิด
 LEGACY_REALIZED_SEMANTICS = "cycle_realized_v1"
+# semantics ปัจจุบันของ lego-firebase: decision เป็นเพียง intent; broker fill เท่านั้นที่ act
+EXECUTION_CONFIRMED_SEMANTICS = "execution_confirmed_v1"
+CASHFLOW_SEMANTICS_HISTORY = (
+    LEGACY_REALIZED_SEMANTICS, GATED_SEMANTICS, EXECUTION_CONFIRMED_SEMANTICS,
+)
+CASHFLOW_SEMANTICS_RANK = {
+    name: rank for rank, name in enumerate(CASHFLOW_SEMANTICS_HISTORY)
+}
+CASHFLOW_NO_ACTION = "NO_ACTION"
+CASHFLOW_PENDING_EXECUTION = "PENDING_EXECUTION"
+CASHFLOW_FINALIZED = "FINALIZED"
+CASHFLOW_STATUSES = frozenset({
+    CASHFLOW_NO_ACTION, CASHFLOW_PENDING_EXECUTION, CASHFLOW_FINALIZED,
+})
 
 # คอลัมน์เงิน 7 ตัว (6, 12–17) — round 2dp เฉพาะตอนแสดง (ตรง columns_presented ฝั่ง engine)
 MONEY_COLS = ["ราคา Pₙ (USD)", "มูลค่าพอร์ต (USD)", "ส่วนต่างเป้าหมาย (USD)",
@@ -149,15 +164,52 @@ def _traded_flags(df: pd.DataFrame) -> list[bool]:
             & df["จำนวนสั่ง (หุ้น)"].astype(float).gt(0)).tolist()
 
 
+def _semantics(df: pd.DataFrame) -> pd.Series:
+    """คืน semantics ต่อแถว; missing/unknown คงเป็น legacy ที่ dashboard ห้ามเดา."""
+    if "semantics" not in df.columns:
+        return pd.Series([""] * len(df), index=df.index, dtype="object")
+    return df["semantics"].fillna("").astype(str)
+
+
+def _execution_flags(df: pd.DataFrame) -> list[bool]:
+    return _semantics(df).eq(EXECUTION_CONFIRMED_SEMANTICS).tolist()
+
+
+def _positive_numeric(df: pd.DataFrame, column: str) -> pd.Series:
+    """ค่าบวก finite; missing/อ่านไม่ได้เป็น False เพื่อ fail closed."""
+    if column not in df.columns:
+        return pd.Series([False] * len(df), index=df.index, dtype=bool)
+    values = pd.to_numeric(df[column], errors="coerce")
+    return values.gt(0) & np.isfinite(values)
+
+
+def _confirmed_execution_flags(df: pd.DataFrame) -> list[bool]:
+    """act จริง = semantics v3 + FINALIZED + execution quantity/price ที่ใช้ได้.
+
+    READY_*, ordered quantity, SUBMITTED, PENDING, REJECTED และ EXPIRED ไม่ใช่
+    execution evidence และต้องแช่แข็ง ledger ทั้งหมด.
+    """
+    execution = pd.Series(_execution_flags(df), index=df.index)
+    if "cashflow_status" not in df.columns:
+        return [False] * len(df)
+    finalized = df["cashflow_status"].fillna("").astype(str).eq(CASHFLOW_FINALIZED)
+    valid_qty = _positive_numeric(df, "execution_quantity")
+    valid_price = _positive_numeric(df, "execution_price")
+    return (execution & finalized & valid_qty & valid_price).tolist()
+
+
 def _gated_flags(df: pd.DataFrame) -> list[bool]:
     """แถวไหนอยู่ใต้ semantics gated_theoretical_v2 (แถวเก่าห้ามคำนวณด้วยสมการนี้)
 
     ไม่มีคอลัมน์ semantics เลย -> ทั้ง frame มาจากก่อนมีฟิลด์นี้ (เก่ากว่า v1 ด้วยซ้ำ)
     ถือว่าไม่ gated ทั้งหมด (fail safe เหมือน semantics เก่าอื่น ๆ) ไม่ใช่ถือว่า gated
     """
-    if "semantics" not in df.columns:
-        return [False] * len(df)
-    return df["semantics"].astype(str).eq(GATED_SEMANTICS).tolist()
+    return _semantics(df).eq(GATED_SEMANTICS).tolist()
+
+
+def _known_cashflow_flags(df: pd.DataFrame) -> list[bool]:
+    semantics = _semantics(df)
+    return semantics.isin([GATED_SEMANTICS, EXECUTION_CONFIRMED_SEMANTICS]).tolist()
 
 
 def _reference_context(df: pd.DataFrame, p0: float | None) -> tuple[float, float] | None:
@@ -201,8 +253,8 @@ def _apply_reference_column(out: pd.DataFrame, source: pd.DataFrame,
         return out
 
     reference = fix_c * np.log(prices / resolved_p0)
-    gated = pd.Series(_gated_flags(source), index=source.index)
-    out.loc[gated.to_numpy(), "Rₙ อ้างอิง (USD)"] = reference.loc[gated].to_numpy()
+    known = pd.Series(_known_cashflow_flags(source), index=source.index)
+    out.loc[known.to_numpy(), "Rₙ อ้างอิง (USD)"] = reference.loc[known].to_numpy()
     return out
 
 
@@ -216,15 +268,12 @@ def integrity_report(df: pd.DataFrame, p0_hint: float | None = None,
       E1  FIX_C คงที่:   Vₙ + gapₙ = FIX_C ทุกแถว   (นิยาม gap = FIX_C − Vₙ)
       E2  มูลค่าพอร์ต:    Vₙ = holdingsₙ × Pₙ
       E3  อ้างอิง:        Rₙ = FIX_C × ln(Pₙ / P₀)
-      E4  ต่อสเต็ป (gated): act (signal=1 + READY + qty>0) ->
-                         ΔAₙ = FIX_C × (Pₙ / P_acted − 1)
-                         โดย P_acted = ราคาแถว act ล่าสุด (reconstruct จาก decision series)
-                         pass (ทุกกรณีอื่น) -> ΔAₙ = 0 (แช่แข็ง)
-                         แถว semantics เก่า (legacy/cycle_realized_v1) -> ข้ามพร้อมหมายเหตุ
+      E4  ต่อสเต็ป:       v2 act จาก decision price; v3 act เฉพาะ FINALIZED และใช้
+                         execution_price; PASS/pending/rejected -> ΔAₙ = 0
       E5  สะสม:          Aₙ = Aₙ₋₁ + ΔAₙ — ข้ามเฉพาะรอยต่อเปลี่ยน semantics
                          (baseline Aₙ รีเซ็ตเป็น 0)
-      E6  ส่วนเกิน (smooth): act -> Eₙ = Aₙ − Rₙ ;
-                         pass -> Eₙ = Aₙ − FIX_C × ln(P_acted / P₀)
+      E6  ส่วนเกิน (smooth): act -> Eₙ = Aₙ − Rₙ(row quote) ;
+                         frozen -> Eₙ = Aₙ − FIX_C × ln(P_acted / P₀)
       E7  โครงสร้าง:      step เพิ่มตาม market slot (มี market_ordinal -> Δstep = Δordinal ≥ 1;
                          ไม่มี -> step +1 แบบเดิม), version +1 ทุกแถว, signal ∈ {0,1}
       E8  decision:      signal=1 + READY + qty>0 เท่านั้นที่เทรด; ทุกกรณีอื่นแช่แข็ง
@@ -241,8 +290,6 @@ def integrity_report(df: pd.DataFrame, p0_hint: float | None = None,
     sig = df["DNA signal"].astype(int)
     qty = df["จำนวนสั่ง (หุ้น)"].astype(float)
     status = df["สถานะ"].astype(str)
-    traded = _traded_flags(df)
-
     fixc_series = v + gap
     fix_c = float(fixc_series.iloc[0])
     scale = tol * max(1.0, abs(fix_c))
@@ -269,56 +316,71 @@ def integrity_report(df: pd.DataFrame, p0_hint: float | None = None,
     else:
         add("E3", "Rₙ = FIX_C × ln(Pₙ/P₀)", None, True, "ข้าม — ไม่รู้ P₀ (ไม่มีแถว genesis/state)")
 
-    # แถว semantics เก่า (legacy price-formula / cycle_realized_v1): ตรวจสมการ gated ไม่ได้
-    gated = _gated_flags(df)
+    # สร้าง expected ledger จาก contract เดียวกับที่ dashboard ใช้แสดง แล้วเทียบ
+    # ค่า persist ตรง ๆ. execution_confirmed_v1 จึงถูกตรวจทุกแถว ไม่ถูกจัดเป็น
+    # "legacy" แล้ว skip จนรายงานเขียวทั้งชุดเหมือนเวอร์ชันก่อน.
+    semantics = _semantics(df)
+    known = semantics.isin([GATED_SEMANTICS, EXECUTION_CONFIRMED_SEMANTICS])
+    legacy = semantics.eq(LEGACY_REALIZED_SEMANTICS)
+    unknown = ~(known | legacy)
+    execution = semantics.eq(EXECUTION_CONFIRMED_SEMANTICS)
+    semantic_ranks = semantics.map(CASHFLOW_SEMANTICS_RANK)
+    semantics_downgrade = semantic_ranks.diff().lt(0)
+    semantics_downgrade_count = int(semantics_downgrade.fillna(False).sum())
+    expected = recompute_gated_ledger(df, p0=p0)
+    expected_dA = expected["ΔAₙ ต่อสเต็ป (USD)"].astype(float)
+    expected_E = expected["Eₙ ส่วนเกินสะสม (USD)"].astype(float)
 
-    # reconstruct P_acted (ราคาแถว act ล่าสุด) จาก decision series:
-    # act -> เลื่อนเป็น Pₙ ; pass -> แช่แข็ง
-    # prev_acted[i] = P_acted "ก่อน" แถว i (None = ยังไม่รู้ เช่นตัดหน้า chain มา)
+    resid4 = (dA - expected_dA).abs()[known]
+    r4 = _max_abs(resid4) if bool(known.any()) else None
+
+    # Provenance fence: FINALIZED ที่ขาด fill qty/price และ fill fields บนสถานะ
+    # ที่ยังไม่ FINALIZED ล้วนผิด contract แม้ตัวเลข recurrence บังเอิญเป็นศูนย์.
+    cashflow_status = (df["cashflow_status"].fillna("").astype(str)
+                       if "cashflow_status" in df.columns
+                       else pd.Series([""] * len(df), index=df.index))
+    finalized = cashflow_status.eq(CASHFLOW_FINALIZED)
+    execution_qty = _positive_numeric(df, "execution_quantity")
+    execution_price = _positive_numeric(df, "execution_price")
+    confirmed = finalized & execution_qty & execution_price
+    decision_acted = pd.Series(_traded_flags(df), index=df.index, dtype=bool)
+    status_matches_decision = (
+        (decision_acted & cashflow_status.isin([
+            CASHFLOW_PENDING_EXECUTION, CASHFLOW_FINALIZED]))
+        | (~decision_acted & cashflow_status.eq(CASHFLOW_NO_ACTION))
+    )
+    invalid_execution = execution & (
+        ~cashflow_status.isin(CASHFLOW_STATUSES)
+        | (finalized & ~confirmed)
+        | (~finalized & (execution_qty | execution_price))
+        | ~status_matches_decision
+    )
+    invalid_execution_count = int(invalid_execution.sum())
+    legacy_count = int(legacy.sum())
+    unknown_count = int(unknown.sum())
+    notes4 = []
+    if legacy_count:
+        notes4.append(f"ข้าม {legacy_count} แถว semantics เก่าที่รู้จัก")
+    if unknown_count:
+        notes4.append(f"semantics ว่าง/ไม่รู้จัก {unknown_count} แถว — fail closed")
+    if semantics_downgrade_count:
+        notes4.append(
+            f"cashflow semantics เดินถอยหลัง {semantics_downgrade_count} จุด — fail closed")
+    if invalid_execution_count:
+        notes4.append(f"execution provenance ผิด {invalid_execution_count} แถว")
+    note4 = " · ".join(notes4)
+    equation4 = ("v2 decision-price / v3 FINALIZED execution-price; frozen ΔAₙ = 0"
+                 if bool(execution.any()) else
+                 "gated: act ΔAₙ = FIX_C × (Pₙ/P_acted − 1) ; pass ΔAₙ = 0")
+    ok4 = (((r4 is None) or r4 <= scale)
+           and invalid_execution_count == 0 and unknown_count == 0
+           and semantics_downgrade_count == 0)
+    add("E4", equation4, r4, ok4,
+        note4 or ("ไม่มีแถวตรวจได้" if r4 is None else ""))
+
     n = len(df)
-    prev_acted: list[float | None] = [None] * n
-    acted: float | None = None
-    for i in range(n):
-        prev_acted[i] = acted
-        if i == 0 and genesis:
-            acted = float(p.iloc[0])            # genesis: P_acted เริ่ม = P₀
-        elif not gated[i]:
-            acted = float(p.iloc[i])            # semantics เก่า: pointer เลื่อนทุกแถว
-        elif traded[i]:
-            acted = float(p.iloc[i])            # act เฉพาะแถวที่เทรดจริง
-
-    resid4, skip4 = [], 0
-    resid6, skip6 = [], 0
-    for i in range(n):
-        if i == 0 and genesis:
-            continue                             # แถว genesis เช็คใน E6 (ทุกค่า = 0)
-        if not gated[i]:
-            skip4 += 1
-            skip6 += 1
-            continue
-        pa = prev_acted[i]
-        if traded[i]:
-            if pa is None:
-                skip4 += 1                       # ไม่รู้ P_acted ก่อนหน้า (ตัดหน้า chain)
-            else:
-                resid4.append(abs(float(dA.iloc[i]) - fix_c * (float(p.iloc[i]) / pa - 1.0)))
-            resid6.append(abs(float(E.iloc[i]) - (float(A.iloc[i]) - float(R.iloc[i]))))
-        else:
-            resid4.append(abs(float(dA.iloc[i])))          # pass (ไม่เทรด) -> ΔAₙ = 0 แช่แข็ง
-            if pa is None or p0 is None or p0 <= 0:
-                skip6 += 1                       # smooth E ต้องรู้ P_acted และ P₀
-            else:
-                resid6.append(abs(float(E.iloc[i])
-                                  - (float(A.iloc[i]) - fix_c * math.log(pa / p0))))
-
-    r4 = max(resid4) if resid4 else None
-    note4 = "" if skip4 == 0 else f"ข้าม {skip4} แถว (semantics เก่า/ไม่รู้ P_acted)"
-    add("E4", "gated: act ΔAₙ = FIX_C × (Pₙ/P_acted − 1) ; pass ΔAₙ = 0",
-        r4, (r4 is None) or r4 <= scale, note4 or ("ไม่มีแถวตรวจได้" if r4 is None else ""))
-
     if n > 1:
-        gs = pd.Series(gated, index=df.index)
-        boundary = gs.ne(gs.shift(1))                   # รอยต่อเปลี่ยน semantics (สองทิศ)
+        boundary = semantics.ne(semantics.shift(1))       # exact semantics boundary
         boundary.iloc[0] = False
         resid5 = A - (A.shift(1) + dA)
         r5 = _max_abs(resid5[~boundary])
@@ -328,14 +390,16 @@ def integrity_report(df: pd.DataFrame, p0_hint: float | None = None,
     else:
         add("E5", "Aₙ = Aₙ₋₁ + ΔAₙ", None, True, "แถวเดียว — ไม่มีคู่เทียบ")
 
-    r6 = max(resid6) if resid6 else 0.0
-    if genesis:
-        r6 = max(r6, abs(R.iloc[0]), abs(dA.iloc[0]), abs(A.iloc[0]), abs(E.iloc[0]))
-        note6 = "รวมเช็คแถวแรก R₀=ΔA₀=A₀=E₀=0"
-    else:
-        note6 = "" if skip6 == 0 else f"ข้าม {skip6} แถว (semantics เก่า/ไม่รู้ P_acted/P₀)"
-    add("E6", "smooth: act Eₙ = Aₙ − Rₙ ; pass Eₙ = Aₙ − FIX_C × ln(P_acted/P₀)",
-        r6, r6 <= scale, note6)
+    resid6 = (E - expected_E).abs()[known]
+    r6 = _max_abs(resid6) if bool(known.any()) else 0.0
+    notes6 = []
+    if legacy_count:
+        notes6.append(f"ข้าม {legacy_count} แถว semantics เก่าที่รู้จัก")
+    if unknown_count:
+        notes6.append(f"semantics ว่าง/ไม่รู้จัก {unknown_count} แถว — fail closed")
+    note6 = " · ".join(notes6)
+    add("E6", "act Eₙ = Aₙ − Rₙ(row quote); frozen Eₙ = Aₙ − FIX_C × ln(P_acted/P₀)",
+        r6, r6 <= scale and unknown_count == 0, note6)
 
     # DNA เดินตาม market slot: ปกติ scheduler ไม่พลาด -> step +1 เหมือนเดิมทุกประการ
     # แต่ถ้าพลาด slot step ต้องกระโดดเท่ากับ market_ordinal ที่ข้ามไป (ห้ามย้อน/ซ้ำ)
@@ -358,7 +422,8 @@ def integrity_report(df: pd.DataFrame, p0_hint: float | None = None,
     add("E7", "step ตาม market slot / version +1 / signal ∈ {0,1}", None, ok7,
         note_step if ok7 else "ลำดับ step/version ขาด หรือ signal นอก {0,1}")
 
-    # E8 ใช้กฎเดียวกับ ledger: READY ที่ signal=0 หรือ qty=0 คือแถวผิด ไม่ใช่แถว act
+    # E8 ตรวจ decision contract. ใต้ v3 READY_* ยังเป็น intent; E4 เป็นผู้ตรวจ
+    # หลักฐาน execution แยกต่างหากเพื่อไม่เรียก decision ว่า fill จริง.
     ready_buy = status.eq(READY_BUY)
     ready_sell = status.eq(READY_SELL)
     ready = ready_buy | ready_sell
@@ -366,7 +431,11 @@ def integrity_report(df: pd.DataFrame, p0_hint: float | None = None,
                    | (ready_sell & sig.eq(1) & gap.lt(0) & qty.gt(0)))
     valid_frozen = ~ready & qty.eq(0)
     bad = int((~(valid_trade | valid_frozen)).sum())
-    add("E8", "signal=1 + READY + qty>0 เท่านั้นที่เทรด; ทุกกรณีอื่นแช่แข็ง", None, bad == 0,
+    equation8 = ("decision ต้อง signal=1 + READY + order qty>0; "
+                 "act จริงต้อง FINALIZED + execution qty/price>0"
+                 if bool(execution.any()) else
+                 "signal=1 + READY + qty>0 เท่านั้นที่เทรด; ทุกกรณีอื่นแช่แข็ง")
+    add("E8", equation8, None, bad == 0,
         "" if bad == 0 else f"ผิด {bad} แถว")
 
     report = pd.DataFrame(checks, columns=["ข้อ", "สมการ/กฎ", "residual สูงสุด", "ผ่าน", "หมายเหตุ"])
@@ -374,21 +443,13 @@ def integrity_report(df: pd.DataFrame, p0_hint: float | None = None,
 
 
 def recompute_gated_ledger(df: pd.DataFrame, p0: float | None = None) -> pd.DataFrame:
-    """คำนวณคอลัมน์ recurrence (Rₙ, ΔAₙ, Aₙ, Eₙ) ใหม่จาก input ที่เชื่อถือได้
-    (ราคา Pₙ + การตัดสินใจ + P₀) ตามหลักการ "บัญชีแบบแช่แข็ง"
+    """คำนวณ recurrence ใหม่ตาม semantics ของแถว โดยไม่แก้ decision evidence.
 
-    ใช้เพราะ dashboard เป็น read-only: ถ้า engine เขียน recurrence ผิด (เช่นแถว PASS
-    ที่ยัง act, ΔAₙ ≠ 0) เราจะ "ไม่เชื่อ" ค่าที่เก็บมา แต่ derive ใหม่จากราคา+การตัดสินใจ
-    เพื่อให้ตาราง/กราฟที่ "แสดง" ถูกต้องตามหลักการเสมอ
-
-    act (signal=1 + READY_BUY/READY_SELL + qty>0): ΔAₙ = FIX_C×(Pₙ/P_acted−1),
-        เลื่อน P_acted = Pₙ, Eₙ = Aₙ − Rₙ
-    pass (ทุกกรณีอื่น): ΔAₙ = 0, Aₙ ค้าง, P_acted แช่แข็ง, Eₙ = Aₙ − FIX_C×ln(P_acted/P₀)
-    แถว semantics เก่า (legacy/cycle_realized_v1) -> คงค่าเดิม (ไม่แตะ)
-
-    Rₙ ไม่เคยแช่แข็ง: recompute จากราคาตลาดทุกแถว gated ไม่ว่า act หรือ pass
-    เป็น no-op กับ chain ที่ค่าถูกอยู่แล้ว (residual 0) จึงปลอดภัยจะเรียกก่อนแสดงผลเสมอ
-    คอลัมน์ตัดสินใจไม่ถูกเขียนทับ — dashboard ห้ามแก้หลักฐานที่ commit ไปแล้ว
+    ``gated_theoretical_v2`` ใช้ decision price เมื่อ READY_* เป็น act ตามสัญญาเดิม.
+    ``execution_confirmed_v1`` ใช้ ``execution_price`` และ act เฉพาะแถวที่
+    ``cashflow_status=FINALIZED`` พร้อม ``execution_quantity>0`` และราคา > 0;
+    pending/rejected/expired/PASS ล้วนแช่แข็ง. Rₙ ยังใช้ quote Pₙ ทุกแถว.
+    semantics เก่าหรือไม่รู้จักคงค่าที่เก็บไว้ ไม่เดาสูตรใหม่ให้หลักฐานเก่า.
     """
     if df.empty or any(c not in df.columns for c in RECOMPUTE_REQUIRED):
         # fail safe: ไม่ครบคอลัมน์ -> ไม่คำนวณ ledger เลย
@@ -405,8 +466,15 @@ def recompute_gated_ledger(df: pd.DataFrame, p0: float | None = None) -> pd.Data
     if p0 is None and genesis:
         p0 = float(p.iloc[0])                          # แถว genesis: P₀ = ราคาแถวแรก
     can_ref = p0 is not None and p0 > 0
+    semantics = _semantics(out).tolist()
     gated = _gated_flags(out)
-    traded = _traded_flags(out)
+    execution = _execution_flags(out)
+    gated_acted = _traded_flags(out)
+    execution_acted = _confirmed_execution_flags(out)
+    if "execution_price" in out.columns:
+        execution_prices = pd.to_numeric(out["execution_price"], errors="coerce")
+    else:
+        execution_prices = pd.Series([np.nan] * len(out), index=out.index)
 
     R = out["Rₙ อ้างอิง (USD)"].astype(float).tolist()
     dA = out["ΔAₙ ต่อสเต็ป (USD)"].astype(float).tolist()
@@ -415,31 +483,66 @@ def recompute_gated_ledger(df: pd.DataFrame, p0: float | None = None) -> pd.Data
 
     acted: float | None = None
     A_prev = 0.0
+    previous_semantics: str | None = None
     for i in range(len(out)):
         Pi = float(p.iloc[i])
+        known = gated[i] or execution[i]
+        if known and can_ref:
+            R[i] = fix_c * math.log(Pi / p0)
+
         if i == 0:
-            if genesis:                               # anchor เริ่มต้น: ทุกค่า = 0
-                R[i] = dA[i] = A[i] = E[i] = 0.0
+            if genesis and known:
+                # P_acted seed ของ chain คือ quote P₀. v2 genesis ยังเป็นศูนย์;
+                # v3 genesis อาจถูก worker patch ภายหลังด้วย fill ที่มี slippage.
                 acted, A_prev = Pi, 0.0
-            else:                                     # chain ตัดหน้ามา -> เชื่อ anchor เดิม
-                acted, A_prev = Pi, float(A[i])
+                if execution[i] and execution_acted[i]:
+                    action_price = float(execution_prices.iloc[i])
+                    d = fix_c * (action_price / acted - 1.0)
+                    A_prev += d
+                    dA[i], A[i], E[i] = d, A_prev, A_prev - R[i]
+                    acted = action_price
+                else:
+                    dA[i], A[i], E[i] = 0.0, 0.0, 0.0
+            else:
+                # ชุดข้อมูลตัดหน้า chain: ไม่มี P_acted/A ก่อนแถวแรก จึงรักษา
+                # baseline ที่ persist มา แล้วเริ่มตรวจ/recompute จากแถวถัดไป.
+                A_prev = float(A[i])
+                if execution[i] and execution_acted[i]:
+                    acted = float(execution_prices.iloc[i])
+                else:
+                    acted = Pi
+            previous_semantics = semantics[i]
             continue
-        if not gated[i]:                              # legacy: คงค่าเดิม, เลื่อน pointer ทุกแถว
+
+        semantics_changed = semantics[i] != previous_semantics
+        if not known:                                 # legacy/unknown: คงค่าเดิม
             acted, A_prev = Pi, float(A[i])
+            previous_semantics = semantics[i]
             continue
+
+        if semantics_changed:
+            # backend reset A baseline เมื่อ cashflow semantics เปลี่ยน แต่คง
+            # P_acted จาก contract ก่อนหน้าไว้เป็น seed ของก้าวแรก.
+            A_prev = 0.0
         if acted is None:                             # ไม่มี genesis ในชุด -> ใช้แถวก่อนหน้า
             acted, A_prev = float(p.iloc[i - 1]), float(A[i - 1])
-        if can_ref:
-            R[i] = fix_c * math.log(Pi / p0)
-        if traded[i]:                                 # act: ก้าวหนึ่งก้อนจาก P_acted
-            d = fix_c * (Pi / acted - 1.0)
+
+        action_price: float | None = None
+        if gated[i] and gated_acted[i]:
+            action_price = Pi
+        elif execution[i] and execution_acted[i]:
+            action_price = float(execution_prices.iloc[i])
+
+        if action_price is not None:                  # act ที่ contract นั้นยืนยัน
+            d = fix_c * (action_price / acted - 1.0)
             A_prev += d
             dA[i], A[i], E[i] = d, A_prev, A_prev - R[i]
-            acted = Pi
-        else:                                         # pass: แช่แข็ง
+            acted = action_price
+        else:                                         # PASS/pending/rejected: แช่แข็ง
             dA[i], A[i] = 0.0, A_prev
             if can_ref:
                 E[i] = A_prev - fix_c * math.log(acted / p0)
+        previous_semantics = semantics[i]
 
     out["Rₙ อ้างอิง (USD)"] = R
     out["ΔAₙ ต่อสเต็ป (USD)"] = dA
@@ -466,8 +569,8 @@ def count_ledger_corrections(stored: pd.DataFrame, fixed: pd.DataFrame,
 # ============================================================================
 # Rebalancing 101 — gated demo (DNA gate + บัญชีแบบแช่แข็ง / frozen ledger)
 # ----------------------------------------------------------------------------
-# playground เชิงสอน: สุ่มราคาแล้วเดิน ledger ทฤษฎีแบบ gated_theoretical_v2 เดียวกับ
-# engine เพื่อเห็นว่า "รอบที่ DNA signal=1 แต่ตัดสินใจ PASS (จำนวนสั่ง = 0)" ถูกบันทึก
+# playground เชิงสอน: สุ่มราคาแล้วเดิน ledger historical gated_theoretical_v2 เพื่อเห็นว่า
+# "รอบที่ DNA signal=1 แต่ตัดสินใจ PASS (จำนวนสั่ง = 0)" ถูกบันทึก
 # ในบัญชีแบบแช่แข็งอย่างไร — holdings แช่ตั้งแต่ act ล่าสุด, ΔAₙ = 0, Eₙ ค้าง (smooth)
 # สูตรตรงกับ gated_rebalancing_cashflow_from_prices ของ Webull_Dashboard/manual_tools.py
 # และ compute_recurrence ของ lego-firebase/lego_one_row.py
